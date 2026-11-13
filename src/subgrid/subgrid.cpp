@@ -10,6 +10,7 @@
 #include <string>
 #include <algorithm>
 #include <limits>
+#include <utility>
 
 #include "athena.hpp"
 #include "parameter_input.hpp"
@@ -142,6 +143,22 @@ Subgrid::Subgrid(MeshBlockPack *ppack, ParameterInput *pin) :
                 << "requires at least " << nrecon + reach << " ghost zones (" << nrecon
                 << " read by the reconstruction + " << reach << " for the model "
                 << "inputs), but <mesh>/nghost=" << indcs.ng << std::endl;
+      std::exit(EXIT_FAILURE);
+    }
+  }
+
+  // (4b) The R and Q models: R and Q are needed in 1 ghost layer (for div R, div Q), so
+  // the inputs of their networks are read out to 1 + stencil/2 ghost layers, each with
+  // its gradient stencil
+  for (const auto &p : {std::make_pair("r", &model_r), std::make_pair("q", &model_q)}) {
+    if (p.second->type != SubgridModelType::ml) continue;
+    const int st = p.second->net->model.stencil;
+    const int need = 1 + st/2 + stencil_width;
+    if (indcs.ng < need) {
+      std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
+                << std::endl << "<subgrid>/model_" << p.first << " = ml (stencil " << st
+                << ") requires at least " << need << " ghost zones, but <mesh>/nghost="
+                << indcs.ng << std::endl;
       std::exit(EXIT_FAILURE);
     }
   }
