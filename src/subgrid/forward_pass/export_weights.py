@@ -1,5 +1,6 @@
-"""Export the conserved-variable gate, cooling and k_sg models (models/conserved/) to flat
-binaries for the Kokkos forward passes (gate_forward.cpp, cooling_forward.cpp, ksg_forward.cpp),
+"""Export the conserved-variable gate, cooling, k_sg, R and q models (models/conserved/) to flat
+binaries for the Kokkos forward passes (gate_forward.cpp, cooling_forward.cpp, ksg_forward.cpp,
+r_forward.cpp, q_forward.cpp) and AthenaK's <subgrid>/weights_*,
 plus a reference input/output pair computed with the JAX model to check the C++ against.
 
 The reference input is a cached validation frame (REF_FRAME) of the model's own cache, the
@@ -8,7 +9,7 @@ their real range.
 
 Run from the project root with the venv (the pickles hold jax-era arrays, and the reference
 uses the real model code):
-  venv/bin/python athenak/src/subgrid/forward_pass/export_weights.py                  # all three
+  venv/bin/python athenak/src/subgrid/forward_pass/export_weights.py                  # all five
   venv/bin/python athenak/src/subgrid/forward_pass/export_weights.py ksg [model.pkl]  # one, other pickle
 
 Writes data/<model>/{weights,reference}.bin next to this file.  Format of weights.bin: see
@@ -20,6 +21,19 @@ stencil_net.hpp.  reference.bin (little-endian):
            with --ksg-model its k_sg inputs log10 f, log10 (1 - f) [2][nz][ny][nx]; the k_sg
            model it names is written to data/cooling/ksg_weights.bin
   ksg:     u0[5][nz][ny][nx], z0[nz][ny][nx], f[nz][ny][nx], k_sg[nz][ny][nx]
+  r:       u0[5][nz][ny][nx], z[5][nz][ny][nx] (z_1..z_5), S[6][nz][ny][nx], f[nz][ny][nx],
+           k_sg[nz][ny][nx], R[6][nz][ny][nx] (R = 2 rho k_sg S, PAIRS order xx yy zz xy xz yz)
+  q:       u0[5][nz][ny][nx], z[4][nz][ny][nx] (z_m, a_x, a_y, a_z), q[3][nz][ny][nx]
+
+The R model (models/conserved/rvv_model.py) is written as two AthenaK models that share its
+input standardisation: data/r/weights.bin, its S network (z_1..z_5, <subgrid>/weights_r), and
+data/r/ksg_weights.bin, its f network (z_0, <subgrid>/weights_ksg), so that the k_sg in
+R = 2 rho k_sg S is the one R was trained with.  A model trained with --no-separate (one
+network, z_0..z_5) is written whole to weights.bin, and AthenaK reads z_1..z_5 from it.
+
+The q model (models/conserved/Q_model.py, <subgrid>/weights_q) is written as one file: its
+magnitude network then its direction network (--separate, the default), whose outputs the C++
+concatenates to (z_m, a_x, a_y, a_z), or its one network (--no-separate).
 """
 import importlib
 import pickle
@@ -41,7 +55,9 @@ REF_FRAME = 64  # a validation frame (val_every 5) after t_min = 2.5
 DEFAULT_PKL = {"gate": ROOT / "outputs/gate_conserved_20261109_220911/gate_model.pkl",
                # predicted gate + k_sg inputs (--gate-model, --ksg-model)
                "cooling": ROOT / "outputs/cooling_conserved_20261109_234502/cooling_model.pkl",
-               "ksg": ROOT / "outputs/ksg_conserved_20261109_222634/ksg_model.pkl"}
+               "ksg": ROOT / "outputs/ksg_conserved_20261109_222634/ksg_model.pkl",
+               "r": ROOT / "outputs/rvv_conserved_20261116_173329/rvv_tensor_model.pkl",
+               "q": ROOT / "outputs/q_conserved_20261117_234501/q_model.pkl"}
 
 
 def write_weights(path, m, nets):
@@ -65,6 +81,10 @@ def model_nets(kind, m):
     """The networks of pickled model m in the order the C++ expects (one for each model)."""
     if m.get("inputs") != "conserved":
         raise ValueError(f"{kind}: not a conserved-variable model; the C++ builds only those inputs")
+    if kind == "r" and isinstance(m["params"], dict):
+        return [m["params"]["S"]]
+    if kind == "q" and isinstance(m["params"], dict):
+        return [m["params"]["mag"], m["params"]["dir"]]
     return [m["params"]]
 
 
@@ -127,7 +147,39 @@ def export_ksg(pkl):
     print(f"ksg: {pkl}, frame {REF_FRAME}, f in [{f.min():.3e}, {f.max():.3e}]")
 
 
-EXPORT = {"gate": export_gate, "cooling": export_cooling, "ksg": export_ksg}
+def export_r(pkl):
+    m, mod, u, _ = load(pkl)
+    write_weights(OUT / "r/weights.bin", m, model_nets("r", m))
+    if isinstance(m["params"], dict):
+        write_weights(OUT / "r/ksg_weights.bin", m, [m["params"]["f"]])
+    U = jnp.asarray(u)
+    xn = stencil.pad(((mod.features(U[None])[0] - m["x_mean"]) / m["x_std"])[None], m["stencil"] // 2)
+    z = mod.apply(m["params"], xn)[0]  # (nz, ny, nx, 6)
+    S = mod.shape_tensor(z[..., 1:])
+    f = jax.nn.sigmoid(z[..., 0])
+    k = f * conserved.k_max(U)
+    R = mod.rvv_tensor(f, S, U[0], conserved.k_max(U))
+    pairs = lambda T: np.stack([np.asarray(T[..., i, j]) for i, j in mod.rvv.PAIRS])
+    write_reference(OUT / "r/reference.bin", u, np.moveaxis(np.asarray(z[..., 1:]), -1, 0),
+                    pairs(S), f, k, pairs(R))
+    print(f"r: {pkl}, frame {REF_FRAME}, f in [{float(f.min()):.3e}, {float(f.max()):.3e}], "
+          f"min eigenvalue of S {float(jnp.linalg.eigvalsh(S).min()):.3e}")
+
+
+def export_q(pkl):
+    m, mod, u, _ = load(pkl)
+    write_weights(OUT / "q/weights.bin", m, model_nets("q", m))
+    U = jnp.asarray(u)
+    z = mod.apply(m["params"], mod.normalised(m, U[None]))[0]  # (nz, ny, nx, 4)
+    q = np.asarray(mod.predict(m, U[None])[0])  # (3, nz, ny, nx)
+    write_reference(OUT / "q/reference.bin", u, np.moveaxis(np.asarray(z), -1, 0), q)
+    mag = np.linalg.norm(q, axis=0) / np.asarray(mod.q_scale(U))
+    print(f"q: {pkl}, frame {REF_FRAME}, log10 |q| / rho k_max^1.5 in "
+          f"[{np.log10(mag.min()):.2f}, {np.log10(mag.max()):.2f}]")
+
+
+EXPORT = {"gate": export_gate, "cooling": export_cooling, "ksg": export_ksg, "r": export_r,
+          "q": export_q}
 
 if __name__ == "__main__":
     jax.config.update("jax_default_matmul_precision", "highest")  # no TF32 on the GPU: a true float32 reference

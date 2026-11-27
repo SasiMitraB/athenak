@@ -12,6 +12,17 @@
 #include "athena.hpp"
 
 //----------------------------------------------------------------------------------------
+//! \fn Real Log10Xla()
+//! \brief log10(x) computed as log(x)*(1/ln 10). This is bit-identical to a JAX/XLA
+//! port that writes jnp.log(x)*inv_ln10 (jnp.log10 and CUDA's log10 differ from it and
+//! from each other in the last bit); see numerics_check/ in the SubgridCGMModel repo.
+
+KOKKOS_INLINE_FUNCTION
+Real Log10Xla(Real x) {
+  return log(x)*(1.0/log(10.0));
+}
+
+//----------------------------------------------------------------------------------------
 //! \fn Real ISMCoolFnFull()
 //! \brief SPEX cooling curve, taken from Table 2 of Schure et al, A&A 508, 751 (2009),
 //! with Koyama & Inutsuka (2002) below 10^4.2 K and the CGOLS fit above 10^8.15 K, at
@@ -36,7 +47,7 @@ Real ISMCoolFnFull(Real temp) {
       -22.5831, -22.5707, -22.5573, -22.5434, -22.5287, -22.5140, -22.4992, -22.4844,
       -22.4695, -22.4543, -22.4392, -22.4237, -22.4087, -22.3928};
 
-  Real logt = log10(temp);
+  Real logt = Log10Xla(temp);
 
   // for temperatures less than 10^4 K, use Koyama & Inutsuka (2002)
   if (logt <= 4.2) {
@@ -68,11 +79,11 @@ Real ISMCoolFnFull(Real temp) {
 
 KOKKOS_INLINE_FUNCTION
 Real ISMCoolFn(Real temp) {
-  Real logt = log10(temp);
+  Real logt = Log10Xla(temp);
 
   // // turn off cooling below in the extreme ends; Not there in the default
   // implementation
-  if (logt <= log10(1.05e4) || logt > log10(0.95e6)) {
+  if (logt <= Log10Xla(1.05e4) || logt > Log10Xla(0.95e6)) {
     return 0.0;
   }
   return ISMCoolFnFull(temp);

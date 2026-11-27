@@ -12,6 +12,15 @@
 //    - iprob=2 : tanh profile with white noise perturbation at interface (every cell gets
 //                its own random vy, which seeds 3D motions)
 //    - init_file != "none" : read the initial state from a binary file (overrides iprob)
+//    - ic_file != "none"   : read the conserved variables of the whole mesh from a binary file
+//                            (as Athena++'s from_array pgen; overrides iprob and init_file).
+//                            Written by data/make_coarse_ic.py, e.g. a high-resolution
+//                            snapshot block-averaged to this mesh. Layout (little endian):
+//                              char[8] "KHCONSIC", int64 nx1, nx2, nx3, nvar, float64 time,
+//                              float64 U[nvar][nx3][nx2][nx1]
+//                            U = (rho, m1, m2, m3, E, rho s_0, ...), nvar = nhydro + nscalars,
+//                            nx* = the root mesh (no SMR/AMR). Set <time>/start_time = time
+//                            to continue on the snapshot's clock.
 //  Can add other iprob flags for different initial setups.
 //  Can also turn on radiative cooling by setting "ism_cooling" to true in the input file.
 
@@ -20,9 +29,13 @@
 #include <cstdio>
 #include <vector>
 #include <cmath>
+#include <algorithm>
+#include <cstdint>
+#include <string>
 #include <Kokkos_Random.hpp>
 
 #include "athena.hpp"
+#include "globals.hpp"
 #include "parameter_input.hpp"
 #include "coordinates/cell_locations.hpp"
 #include "mesh/mesh.hpp"
@@ -43,11 +56,103 @@ Real pressure, density_hot, density_cold, velocityx_hot, velocityx_cold, scalar_
 
 void constant_bcs(Mesh *pm); // forward declaration
 
+//----------------------------------------------------------------------------------------
+//! \fn ReadConservedIC
+//  \brief Sets u0 (and w0, by Hydro's ConsToPrim) in the active cells of every MeshBlock
+//  from the whole-mesh conserved array in fname (format in the file header above). Every
+//  rank reads the whole file: it is meant for coarse meshes.
+
+void ReadConservedIC(const std::string &fname, Mesh *pm, ParameterInput *pin) {
+  auto fail = [&](const std::string &msg) {
+    std::cout << "### FATAL ERROR in " << __FILE__ << std::endl
+              << "ic_file " << fname << ": " << msg << std::endl;
+    std::exit(EXIT_FAILURE);
+  };
+  if (pm->multilevel) fail("SMR/AMR meshes are not supported");
+  MeshBlockPack *pmbp = pm->pmb_pack;
+  if (pmbp->phydro == nullptr) fail("requires Hydro");
+  const int nhydro = pmbp->phydro->nhydro, nscalars = pmbp->phydro->nscalars;
+  const int nx1 = pm->mesh_indcs.nx1, nx2 = pm->mesh_indcs.nx2, nx3 = pm->mesh_indcs.nx3;
+
+  FILE *fp = std::fopen(fname.c_str(), "rb");
+  if (!fp) fail("cannot open");
+  char magic[8];
+  int64_t dims[4];
+  double time;
+  if (std::fread(magic, 1, 8, fp) != 8 || std::string(magic, 8) != "KHCONSIC" ||
+      std::fread(dims, sizeof(int64_t), 4, fp) != 4 || std::fread(&time, 8, 1, fp) != 1) {
+    std::fclose(fp);
+    fail("not a KHCONSIC file");
+  }
+  if (dims[0] != nx1 || dims[1] != nx2 || dims[2] != nx3) {
+    std::fclose(fp);
+    fail("grid " + std::to_string(dims[0]) + "x" + std::to_string(dims[1]) + "x" +
+         std::to_string(dims[2]) + " does not match the mesh " + std::to_string(nx1) + "x" +
+         std::to_string(nx2) + "x" + std::to_string(nx3));
+  }
+  if (dims[3] != nhydro + nscalars) {
+    std::fclose(fp);
+    fail(std::to_string(dims[3]) + " variables, the run has nhydro + nscalars = " +
+         std::to_string(nhydro + nscalars));
+  }
+  const size_t ncell = static_cast<size_t>(nx1) * nx2 * nx3;
+  std::vector<double> buf(dims[3] * ncell);
+  size_t nread = std::fread(buf.data(), sizeof(double), buf.size(), fp);
+  std::fclose(fp);
+  if (nread != buf.size()) fail("truncated");
+
+  DvceArray4D<Real> d_u("ic_u", dims[3], nx3, nx2, nx1);
+  auto h_u = Kokkos::create_mirror_view(d_u);
+  for (int n = 0; n < dims[3]; ++n)
+    for (int k = 0; k < nx3; ++k)
+      for (int j = 0; j < nx2; ++j)
+        for (int i = 0; i < nx1; ++i)
+          h_u(n, k, j, i) = static_cast<Real>(buf[((n*nx3 + k)*nx2 + j)*nx1 + i]);
+  Kokkos::deep_copy(d_u, h_u);
+
+  // global index of each MeshBlock's first active cell (single level: lloc * block size)
+  auto &indcs = pm->mb_indcs;
+  const int nmb = pmbp->nmb_thispack;
+  DualArray2D<int> off("ic_off", nmb, 3);
+  for (int m = 0; m < nmb; ++m) {
+    const LogicalLocation &ll = pm->lloc_eachmb[pmbp->gids + m];
+    off.h_view(m, 0) = ll.lx1 * indcs.nx1;
+    off.h_view(m, 1) = ll.lx2 * indcs.nx2;
+    off.h_view(m, 2) = ll.lx3 * indcs.nx3;
+  }
+  off.template modify<HostMemSpace>();
+  off.template sync<DevExeSpace>();
+
+  const int is = indcs.is, ie = indcs.ie, js = indcs.js, je = indcs.je;
+  const int ks = indcs.ks, ke = indcs.ke;
+  const int nvar = dims[3];
+  auto &u0 = pmbp->phydro->u0;
+  par_for("KHI_ConservedIC", DevExeSpace(), 0, nmb - 1, ks, ke, js, je, is, ie,
+  KOKKOS_LAMBDA(int m, int k, int j, int i) {
+    const int ig = off.d_view(m, 0) + i - is;
+    const int jg = off.d_view(m, 1) + j - js;
+    const int kg = off.d_view(m, 2) + k - ks;
+    for (int n = 0; n < nvar; ++n) u0(m, n, k, j, i) = d_u(n, kg, jg, ig);
+  });
+  pmbp->phydro->peos->ConsToPrim(u0, pmbp->phydro->w0, false, is, ie, js, je, ks, ke);
+
+  Real t0 = pin->GetOrAddReal("time", "start_time", 0.0);
+  if (global_variable::my_rank == 0) {
+    std::cout << "ic_file " << fname << ": " << nx1 << "x" << nx2 << "x" << nx3 << ", "
+              << nvar << " conserved variables, snapshot time " << time << std::endl;
+    if (std::abs(t0 - time) > 1.0e-6 * std::max(1.0, std::abs(time))) {
+      std::cout << "### WARNING: <time>/start_time = " << t0
+                << " differs from the snapshot time " << time << std::endl;
+    }
+  }
+}
+
 void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
 
   // read problem parameters from input file
   int iprob  = pin->GetReal("problem","iprob");
   std::string init_file = pin->GetOrAddString("problem", "init_file", "none");
+  std::string ic_file = pin->GetOrAddString("problem", "ic_file", "none");
   Real amp   = pin->GetOrAddReal("problem","amp",0.01);                   // amplitude of perturbation  
   Real sigma = pin->GetOrAddReal("problem","sigma",0.05);                 // characteristic length for the region where perturbation is applied
   Real vx_hot = pin->GetOrAddReal("problem","vx_hot",0.0);                 // x-velocity of the hot phase
@@ -97,11 +202,6 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
 
   auto &w0_ = pmbp->phydro->w0;
 
-  if (nscalars == 0) {
-    std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
-              << "This simulation requires nscalars != 0" << std::endl;
-    exit(EXIT_FAILURE);
-  }
 
   // Coordinates of mesh extremes
   Real x1min_mesh = pmy_mesh_->mesh_size.x1min;         
@@ -118,6 +218,18 @@ void ProblemGenerator::UserProblem(ParameterInput *pin, const bool restart) {
   Real vshear_delta = (vx_hot - vx_cold)/2;
 
   units::Units my_unit(pin);
+
+  if (ic_file != "none") {
+    ReadConservedIC(ic_file, pmy_mesh_, pin);
+    return;
+  }
+
+  // the iprob / init_file set-ups fill a passive scalar (ic_file runs need none)
+  if (nscalars == 0) {
+    std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__ << std::endl
+              << "This simulation requires nscalars != 0" << std::endl;
+    exit(EXIT_FAILURE);
+  }
 
   // initialize primitive variables
   if (init_file == "none" && iprob != 1 && iprob != 2) {

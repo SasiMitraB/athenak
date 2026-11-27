@@ -1,6 +1,6 @@
 #!/bin/bash
 # Export the weights of the conserved-variable models (needs the project venv), configure, build
-# and run the three forward-pass checks (gate, cooling, ksg).
+# and run the five forward-pass checks (gate, cooling, ksg, r, q).
 #   ./build_and_run.sh              # Kokkos Serial backend
 #   GPU=1 ./build_and_run.sh        # CUDA, as builds/build_gpu.sh (ARCH=ADA89 by default)
 #   ./build_and_run.sh <cmake flags>  # e.g. -DKokkos_ENABLE_OPENMP=ON
@@ -30,7 +30,7 @@ fi
 cmake -S . -B $BUILD -DCMAKE_BUILD_TYPE=Release "${FLAGS[@]}"
 cmake --build $BUILD -j
 rc=0
-for m in gate cooling ksg; do
+for m in gate cooling ksg r q; do
   echo "=== $m ==="
   ./$BUILD/${m}_forward || rc=1
 done

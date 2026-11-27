@@ -78,6 +78,10 @@ struct OutputBox {
 // plus stencil/2 cells each side) with the 20 standardised features of u0 (k_sg, gate).
 void FillFeatureInputs(MeshBlockPack *pp, SubgridNet &net, const OutputBox &box);
 
+// The q model's inputs: as FillFeatureInputs and, for a model with sn::N_Q_IN inputs, ln k_max
+// and grad ln k_max in channels 20..23 (sn::cell_kmax_features), from the same reads of u0.
+void FillQInputs(MeshBlockPack *pp, SubgridNet &net, const OutputBox &box);
+
 // As FillFeatureInputs, plus the cooling model's channels at the same source cell:
 //   20      g = 1 where the gate logit (channel 0 of gate, on gate_box) is > 0 (p > 0.5)
 //   21, 22  if with_ksg: log10 f and log10 (1 - f), f the k_sg fraction of PredictKsg

@@ -147,6 +147,53 @@ Subgrid::Subgrid(MeshBlockPack *ppack, ParameterInput *pin) :
     }
   }
 
+  // (4a) The R model: the S network of models/conserved/rvv_model.py, the 20 features in
+  // and z1..z5 out (or z0..z5, z0 unused). R = 2 rho k_sg S needs k_sg, so model_ksg = ml
+  // (best the f network of the same model, export_weights.py r).
+  if (model_r.type == SubgridModelType::ml) {
+    const sn::Model &m = model_r.net->model;
+    if (m.n_in != sn::N_FEAT || (m.n_out != 5 && m.n_out != 6)) {
+      std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
+                << std::endl << "<subgrid>/weights_r must have " << sn::N_FEAT
+                << " inputs and 5 (z1..z5) or 6 (z0..z5) outputs, but has " << m.n_in
+                << " and " << m.n_out << std::endl;
+      std::exit(EXIT_FAILURE);
+    }
+    if (!(pmy_pack->pmesh->three_d)) {
+      std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
+                << std::endl << "<subgrid>/model_r = ml needs a 3D mesh (the network "
+                << "is a 3D stencil)" << std::endl;
+      std::exit(EXIT_FAILURE);
+    }
+    if (model_ksg.type != SubgridModelType::ml) {
+      std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
+                << std::endl << "<subgrid>/model_r = ml needs <subgrid>/model_ksg = ml: "
+                << "R = 2 rho k_sg S is 0 with k_sg = 0" << std::endl;
+      std::exit(EXIT_FAILURE);
+    }
+  }
+
+  // (4a') The q model: the network of models/conserved/Q_model.py, the 20 features (and
+  // ln k_max, grad ln k_max for a 24-input model) in and (z_m, a_x, a_y, a_z) out (one
+  // network, or its magnitude and direction networks in one file, export_weights.py q).
+  // q needs only u0; Q = v R + q takes R from model_r.
+  if (model_q.type == SubgridModelType::ml) {
+    const sn::Model &m = model_q.net->model;
+    if ((m.n_in != sn::N_FEAT && m.n_in != sn::N_Q_IN) || m.n_out != 4) {
+      std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
+                << std::endl << "<subgrid>/weights_q must have " << sn::N_FEAT << " or "
+                << sn::N_Q_IN << " inputs and 4 outputs (z_m, a_x, a_y, a_z), but has " << m.n_in
+                << " and " << m.n_out << std::endl;
+      std::exit(EXIT_FAILURE);
+    }
+    if (!(pmy_pack->pmesh->three_d)) {
+      std::cout << "### FATAL ERROR in " << __FILE__ << " at line " << __LINE__
+                << std::endl << "<subgrid>/model_q = ml needs a 3D mesh (the network "
+                << "is a 3D stencil)" << std::endl;
+      std::exit(EXIT_FAILURE);
+    }
+  }
+
   // (4b) The R and Q models: R and Q are needed in 1 ghost layer (for div R, div Q), so
   // the inputs of their networks are read out to 1 + stencil/2 ghost layers, each with
   // its gradient stencil

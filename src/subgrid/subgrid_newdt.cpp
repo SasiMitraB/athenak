@@ -26,13 +26,17 @@ namespace subgrid {
 //! the CFL timestep with c_d = sqrt((gamma P + 3 R_dd)/rho), t_d and t_E over active
 //! cells, and stores it in dtnew, which Mesh::NewTimeStep uses in place of Hydro::dtnew.
 //! Implemented: Hydro::NewTimeStep (which also updates the diffusion and source term
-//! timesteps; identical to the CFL step with R = 0), and with model_c = ml the cooling
-//! time of the total cooling, coarse plus C (SubgridSrcTerms),
-//!   t_cool = e_int / |rho [rho Lambda_cut(T_CG) - Gamma] + C|,
-//! in the form of SourceTerms::NewTimeStep (e_int from w0, both scaled by the CFL number
-//! in Mesh::NewTimeStep). Hydro's own cooling time of the coarse cooling alone still
-//! applies, so where C < 0 the step is no longer than before.
-//! To do: the subgrid wave speed c_d and the t_d, t_E limits.
+//! timesteps; identical to the CFL step with R = 0), and, with model_c = ml or model_q
+//! not zero, the time in which the subgrid energy sources could remove e_int,
+//!   t_E = e_int / ( |rho [rho Lambda_cut(T_CG) - Gamma] + C| + |div Q| ),
+//! the first term with model_c = ml only (the total cooling, coarse plus C), the second
+//! with model_q not zero (div Q of SubgridDivergence in this stage, which runs before this
+//! task), in the form of SourceTerms::NewTimeStep (e_int from w0, scaled by the CFL
+//! number in Mesh::NewTimeStep). The two rates are added in absolute value, not netted,
+//! so heating by div Q cannot hide cooling (or the reverse) and lengthen the step. Hydro's
+//! own cooling time of the coarse cooling alone still applies, so where C < 0 the step is
+//! no longer than before.
+//! To do: the subgrid wave speed c_d and the t_d limit.
 
 TaskStatus Subgrid::SubgridNewTimeStep(Driver *pdrive, int stage) {
   if (stage != (pdrive->nexp_stages)) {
@@ -40,7 +44,9 @@ TaskStatus Subgrid::SubgridNewTimeStep(Driver *pdrive, int stage) {
   }
   TaskStatus tstat = pmy_pack->phydro->NewTimeStep(pdrive, stage);
   dtnew = pmy_pack->phydro->dtnew;
-  if (model_c.type != SubgridModelType::ml) return tstat;
+  const bool do_c = (model_c.type == SubgridModelType::ml);
+  const bool do_q = (model_q.type != SubgridModelType::zero);
+  if (!do_c && !do_q) return tstat;
 
   auto &indcs = pmy_pack->pmesh->mb_indcs;
   const int is = indcs.is, nx1 = indcs.nx1;
@@ -51,16 +57,21 @@ TaskStatus Subgrid::SubgridNewTimeStep(Driver *pdrive, int stage) {
   const int nji  = nx2*nx1;
   auto *phyd = pmy_pack->phydro;
   const Real gm1 = phyd->peos->eos_data.gamma - 1.0;
-  const Real temp_unit = pmy_pack->punit->temperature_cgs();
-  const Real n_unit = pmy_pack->punit->density_cgs()/pmy_pack->punit->mu()
-                      /pmy_pack->punit->atomic_mass_unit_cgs;
-  const Real cooling_unit = pmy_pack->punit->pressure_cgs()/pmy_pack->punit->time_cgs()
-                            /n_unit/n_unit;
-  const Real heating_unit = pmy_pack->punit->pressure_cgs()/pmy_pack->punit->time_cgs()
-                            /n_unit;
-  const Real gamma_heating = phyd->psrc->hrate/heating_unit;
+  // cooling constants: model_c = ml requires <units> and ism_cooling (constructor)
+  Real temp_unit = 0.0, cooling_unit = 1.0, gamma_heating = 0.0;
+  if (do_c) {
+    temp_unit = pmy_pack->punit->temperature_cgs();
+    const Real n_unit = pmy_pack->punit->density_cgs()/pmy_pack->punit->mu()
+                        /pmy_pack->punit->atomic_mass_unit_cgs;
+    cooling_unit = pmy_pack->punit->pressure_cgs()/pmy_pack->punit->time_cgs()
+                   /n_unit/n_unit;
+    const Real heating_unit = pmy_pack->punit->pressure_cgs()/pmy_pack->punit->time_cgs()
+                              /n_unit;
+    gamma_heating = phyd->psrc->hrate/heating_unit;
+  }
   auto &w0 = phyd->w0;
   auto &csg_ = csg;
+  auto &divq_ = divq;
   Real dt_cool = dtnew;
   Kokkos::parallel_reduce("subgrid_cooling_newdt",
                           Kokkos::RangePolicy<>(DevExeSpace(), 0, nmkji),
@@ -70,9 +81,13 @@ TaskStatus Subgrid::SubgridNewTimeStep(Driver *pdrive, int stage) {
     const int j = (idx - m*nkji - (k - ks)*nji)/nx1 + js;
     const int i = (idx - m*nkji - (k - ks)*nji - (j - js)*nx1) + is;
     const Real rho = w0(m,IDN,k,j,i), eint = w0(m,IEN,k,j,i);
-    const Real temp = temp_unit*gm1*eint/rho;
-    const Real coarse = rho*(rho*ISMCoolFn(temp)/cooling_unit - gamma_heating);
-    const Real rate = FLT_MIN + fabs(coarse + csg_(m,k,j,i));
+    Real rate = FLT_MIN;
+    if (do_c) {
+      const Real temp = temp_unit*gm1*eint/rho;
+      const Real coarse = rho*(rho*ISMCoolFn(temp)/cooling_unit - gamma_heating);
+      rate += fabs(coarse + csg_(m,k,j,i));
+    }
+    if (do_q) rate += fabs(divq_(m,k,j,i));
     min_dt = fmin(eint/rate, min_dt);
   }, Kokkos::Min<Real>(dt_cool));
   dtnew = fmin(dtnew, dt_cool);

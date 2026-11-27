@@ -12,9 +12,9 @@ if(NOT CMAKE_BUILD_TYPE)
 endif()
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../../../kokkos ${CMAKE_BINARY_DIR}/kokkos)
 
-# gate/cooling/ksg_forward: checks against the JAX references in data/ (export_weights.py);
+# gate/cooling/ksg/r/q_forward: checks against the JAX references in data/ (export_weights.py);
 # predict: batch prediction for benchmarking/cpp_backend.py
-foreach(target gate_forward cooling_forward ksg_forward predict)
+foreach(target gate_forward cooling_forward ksg_forward r_forward q_forward predict)
   add_executable(${target} ${target}.cpp)
   target_include_directories(${target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   target_compile_definitions(${target} PRIVATE FP_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/data/")

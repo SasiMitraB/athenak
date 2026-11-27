@@ -59,6 +59,7 @@ struct NetInputsKernel {
   DvceArray5D<Real> u0;
   decltype(DualArray2D<BoundaryFlag>().d_view) bcs;  // MeshBlock::mb_bcs on the device
   Extra extra;
+  bool kmax;  // also channels 20..23, ln k_max and its gradient (sn::cell_kmax_features)
 
   KOKKOS_INLINE_FUNCTION void operator()(const int m, const int k, const int j,
                                          const int i) const {
@@ -84,6 +85,7 @@ struct NetInputsKernel {
       xp(sn::xp_index(p, c, plane, n_in)) = (v - x_mean(c))/x_std(c);
     };
     sn::cell_features(u, put);
+    if (kmax) sn::cell_kmax_features(u, put);
     extra(m, src[2], src[1], src[0], put);
   }
 };
@@ -92,13 +94,14 @@ struct NetInputsKernel {
 //! \fn void FillNetInputs
 //! \brief Sizes net for the output cells box of every MeshBlock of the pack and fills its
 //! padded input array (box plus stencil/2 cells on each side) with the standardised
-//! inputs: channels 0..19 the features of u0 (sn::cell_features), then extra(m, k, j, i,
-//! put) at the source block cell (k, j, i), which stores channel c >= 20 with put(c,
-//! value). The caller then runs EvaluateNet(net).
+//! inputs: channels 0..19 the features of u0 (sn::cell_features), with kmax channels
+//! 20..23 (sn::cell_kmax_features, from the same reads of u0), then extra(m, k, j, i, put)
+//! at the source block cell (k, j, i), which stores further channels with put(c, value).
+//! The caller then runs EvaluateNet(net).
 
 template <class Extra>
 void FillNetInputs(MeshBlockPack *pp, SubgridNet &net, const OutputBox &box,
-                   const Extra &extra) {
+                   const Extra &extra, bool kmax = false) {
   static_assert(IDN == 0 && IM1 == 1 && IM2 == 2 && IM3 == 3 && IEN == 4,
                 "the subgrid inputs read u0 channels 0..4 as rho, m_x, m_y, m_z, E");
   auto &indcs = pp->pmesh->mb_indcs;
@@ -124,6 +127,7 @@ void FillNetInputs(MeshBlockPack *pp, SubgridNet &net, const OutputBox &box,
   kern.u0 = pp->phydro->u0;
   kern.bcs = pp->pmb->mb_bcs.d_view;
   kern.extra = extra;
+  kern.kmax = kmax;
   par_for("subgrid_inputs", DevExeSpace(), 0, nmb-1, -h, box.n3-1+h, -h, box.n2-1+h,
           -h, box.n1-1+h, kern);
 }
@@ -132,6 +136,10 @@ void FillNetInputs(MeshBlockPack *pp, SubgridNet &net, const OutputBox &box,
 
 void FillFeatureInputs(MeshBlockPack *pp, SubgridNet &net, const OutputBox &box) {
   FillNetInputs(pp, net, box, NoExtraInputs());
+}
+
+void FillQInputs(MeshBlockPack *pp, SubgridNet &net, const OutputBox &box) {
+  FillNetInputs(pp, net, box, NoExtraInputs(), net.model.n_in == sn::N_Q_IN);
 }
 
 void FillCoolingInputs(MeshBlockPack *pp, SubgridNet &net, const OutputBox &box,

@@ -16,7 +16,7 @@
 //! this order, from u0 (including ghost zones):
 //!   PredictKsg: z0 -> f -> k_sg
 //!   PredictR:   z1..z5 -> A -> S -> R = 2 rho k_sg S
-//!   PredictQ:   w -> q, Q = v R + q
+//!   PredictQ:   z_m, a -> q = rho k_max^{3/2} e^{z_m} a/|a|, Q = v R + q
 //!   PredictC:   g (gate network), z_C (from u0, g and f) -> C
 //!   SubgridDivergence: div R, div Q
 //! SubgridConToPrim and SubgridNewTimeStep replace the Hydro ConToPrim and NewTimeStep
@@ -42,7 +42,7 @@ enum SubgridVIndex {IVECX=0, IVECY=1, IVECZ=2};
 
 // type of model used for each closure term
 //   zero:    set the physical quantity to 0 directly (f = 0, g = 0)
-//   neutral: use the default network outputs (z1..z5 = 0, w = 0, g = 0)
+//   neutral: use the default network outputs (z1..z5 = 0, q = 0, g = 0)
 //   ml:      evaluate the network read from the weights file
 enum class SubgridModelType {zero, neutral, ml};
 
@@ -94,7 +94,7 @@ class Subgrid {
   // models for the four closure terms
   SubgridModel model_ksg;  // z0
   SubgridModel model_r;    // z1..z5
-  SubgridModel model_q;    // w
+  SubgridModel model_q;    // z_m, a (q)
   SubgridModel model_c;    // z_C
   SubgridModel model_gate; // g, the gate input of model_c (<subgrid>/weights_gate, read
                            // when model_c = ml)
@@ -108,7 +108,9 @@ class Subgrid {
   DvceArray4D<Real> ksg;   // k_sg, all ng ghost layers
   DvceArray5D<Real> rsg;   // R_ij (6 comps), 1 ghost layer
   DvceArray5D<Real> aeval; // eigenvalues of A (3 comps), 1 ghost layer
-  DvceArray5D<Real> aevec; // eigenvectors of A (9 comps, row-major), 1 ghost layer
+  DvceArray5D<Real> aevec; // eigenvectors of A (9 comps, row-major: column b is the
+                           // eigenvector of aeval b), 1 ghost layer (stored by PredictR;
+                           // the q model predicts q directly and does not use them)
   DvceArray5D<Real> qsg;   // Q_i (3 comps), 1 ghost layer
   DvceArray4D<Real> csg;   // C, active cells
   DvceArray5D<Real> divr;  // div R (3 comps), active cells
